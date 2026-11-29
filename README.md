@@ -46,8 +46,7 @@ The host's PC must be reachable from the internet on the room's port (shown in t
 
 - **IPv6**: most Brazilian (and many other) ISPs give every home a public IPv6. If both sides have it, it usually just works, even behind CGNAT. Some routers block incoming IPv6 by default; allow the port in the router's IPv6 firewall.
 - **IPv4**: Belfry asks the router to open the port (UPnP). If UPnP is off, forward **TCP and UDP** on the room's port to the host PC.
-- **Enter through a friend**: when someone joins, their Belfry tests whether it reaches the host (IPv4 and IPv6) and the host tests them back. The room card shows the result ("IPv6 ✓ reached by Maria · IPv4 ✗ failed for João"), and reachable friends go into the room code as extra entry points. Whoever can't reach the host connects to one of them and their traffic gets to the host through the room. After someone joins, **copy the code again** to share the version with those entry points.
-- **CGNAT and no IPv6?** Then nobody can reach your PC directly (and with nobody inside there's no one to enter through). Let a friend who is reachable host the room, or run your own relay (any cheap VPS) and put its address in *Settings → Advanced → Extra server* before creating the room:
+- **CGNAT and no IPv6?** Then nobody can reach your PC directly. Let a friend who is reachable host the room, or run your own relay (any cheap VPS) and put its address in *Settings → Advanced → Extra server* before creating the room:
 
   ```bash
   # on the VPS: relays only Belfry rooms, never anyone else's traffic

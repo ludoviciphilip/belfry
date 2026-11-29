@@ -151,13 +151,6 @@ pub fn serve_peers(daemon: Arc<Daemon>, port: u16) -> std::io::Result<()> {
                         },
                         Err(e) => err(400, e),
                     },
-                    (Method::Post, "/p2p/v1/hello") => match body::<belfry_proto::Hello>(&mut req) {
-                        Ok(h) => match daemon.peer_hello(&room, &key, &from, h) {
-                            Ok(()) => json(200, &serde_json::json!({"ok": true})),
-                            Err(e) => err(403, e),
-                        },
-                        Err(e) => err(400, e),
-                    },
                     (Method::Get, "/p2p/v1/history") => match daemon.peer_history(&room, &key, &from) {
                         Ok(h) => json(200, &h),
                         Err(e) => err(403, e),

@@ -116,7 +116,7 @@ impl ChatStore {
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(3))
-        .timeout(Duration::from_secs(10)) // hello waits for the host's own probe of us
+        .timeout(Duration::from_secs(5))
         .build()
 }
 
@@ -127,17 +127,6 @@ pub fn send(ip: &str, room_id: &str, key: &str, msg: &ChatMsg) -> Result<(), Str
         .set("X-Belfry-Room", room_id)
         .set("X-Belfry-Key", key)
         .send_json(msg)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-
-/// Reachability report to the host.
-pub fn send_hello(ip: &str, room_id: &str, key: &str, hello: &belfry_proto::Hello) -> Result<(), String> {
-    agent()
-        .post(&format!("http://{ip}:{PEER_PORT}/p2p/v1/hello"))
-        .set("X-Belfry-Room", room_id)
-        .set("X-Belfry-Key", key)
-        .send_json(hello)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }

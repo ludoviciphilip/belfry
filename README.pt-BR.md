@@ -42,8 +42,7 @@ O PC do host precisa ser alcançável pela internet na porta da sala (aparece no
 
 - **IPv6**: a maioria das operadoras brasileiras dá IPv6 público. Se os dois lados têm, costuma funcionar direto, mesmo com CGNAT. Alguns roteadores bloqueiam entrada IPv6 por padrão: libere a porta no firewall IPv6 do roteador.
 - **IPv4**: o Belfry pede pro roteador abrir a porta (UPnP). Se o UPnP estiver desligado, redirecione **TCP e UDP** da porta da sala pro PC do host.
-- **Entrar por um amigo**: quando alguém entra, o Belfry dele testa se alcança o host (IPv4 e IPv6) e testa de volta se ele mesmo é alcançável. O card da sala mostra o resultado ("IPv6 ✓ alcançado por Maria · IPv4 ✗ falhou para João"), e os amigos alcançáveis entram no código da sala como portas de entrada extras. Quem não alcança o host conecta num deles, e o tráfego chega até o host pela sala. Depois que alguém entra, **copie o código de novo** pra mandar a versão com essas entradas.
-- **CGNAT e sem IPv6?** Aí ninguém alcança seu PC direto (e, sem ninguém dentro, não há por quem entrar). Deixe um amigo alcançável ser o host, ou rode um relay seu (qualquer VPS barata) e coloque o endereço em *Configurações → Avançado → Servidor extra* antes de criar a sala:
+- **CGNAT e sem IPv6?** Aí ninguém alcança seu PC direto. Deixe um amigo alcançável ser o host, ou rode um relay seu (qualquer VPS barata) e coloque o endereço em *Configurações → Avançado → Servidor extra* antes de criar a sala:
 
   ```bash
   # na VPS: repassa só salas do Belfry

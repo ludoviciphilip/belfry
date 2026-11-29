@@ -251,7 +251,6 @@ function roomCard(r) {
           ? `${esc(t("publicAddr"))} <span class="mono">${r.public_addrs.map(esc).join(" · ")}</span> · ${esc(t("port"))} <span class="mono">${r.port}</span>`
           : esc(t("noPublic"))
       }<span class="help" title="${esc(t("reachHelp", { port: r.port }))}">?</span></div>`;
-      body += reachRows(r);
     }
   }
   const menu =
@@ -632,34 +631,11 @@ function openDialog(id) {
   return d;
 }
 
-// What friends found when they tried to reach this PC, per IP family.
-function reachRows(r) {
-  const rc = r.reach;
-  if (!rc) return "";
-  const names = (l) => l.slice(0, 3).map(esc).join(", ") + (l.length > 3 ? ` +${l.length - 3}` : "");
-  const fam = (label, ok, fail) => {
-    if (ok.length) return `<span class="reach-ok">${label} ✓</span> <span class="muted">${esc(t("reachBy", { names: "" }))}${names(ok)}</span>`;
-    if (fail.length) return `<span class="reach-bad">${label} ✗</span> <span class="muted">${esc(t("reachFailBy", { names: "" }))}${names(fail)}</span>`;
-    return "";
-  };
-  const rows = [fam("IPv6", rc.v6_ok, rc.v6_fail), fam("IPv4", rc.v4_ok, rc.v4_fail)].filter(Boolean);
-  if (!rows.length) return "";
-  let out = `<div class="reach reach-test">${rows.join(" · ")}</div>`;
-  const blocked = !rc.v4_ok.length && !rc.v6_ok.length;
-  if (blocked) out += `<p class="note warn">${esc(t("reachBlocked", { port: r.port }))}</p>`;
-  else if (rc.v4_fail.length && !rc.v4_ok.length) out += `<p class="note">${esc(t("reachV4Tip", { port: r.port }))}</p>`;
-  if (rc.via.length) out += `<p class="note">${esc(t("reachVia"))} <b>${names(rc.via)}</b></p>`;
-  return out;
-}
-
 function showShare(room) {
   $("#share-code").textContent = room.code;
   $("#share-addrs").textContent = room.public_addrs.length
     ? `${t("publicAddr")}: ${room.public_addrs.join(" · ")} · ${t("port")} ${room.port}`
     : t("noPublic");
-  if (room.reach && room.reach.via.length) {
-    $("#share-addrs").textContent += " · " + t("reachVia") + " " + room.reach.via.join(", ");
-  }
   $("#btn-copy-share").onclick = () => copy(room.code);
   openDialog("#dlg-share");
 }
