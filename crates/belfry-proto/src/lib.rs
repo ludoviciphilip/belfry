@@ -103,6 +103,38 @@ pub struct RoomView {
     pub peer_key: String,
     #[serde(default)]
     pub cidr: String,
+    /// Hosts only: what members found when they tried to reach this PC.
+    #[serde(default)]
+    pub reach: Option<Reach>,
+}
+
+/// A guest tells the host how to reach it and whether it reached the host.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Hello {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub v4: Option<String>,
+    #[serde(default)]
+    pub v6: Option<String>,
+    #[serde(default)]
+    pub port: u16,
+    /// None = not tested (e.g. same network as the host).
+    #[serde(default)]
+    pub host_v4_ok: Option<bool>,
+    #[serde(default)]
+    pub host_v6_ok: Option<bool>,
+}
+
+/// Names of members who could / couldn't reach the host, per IP family, and
+/// the members put into the code as extra entry points.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Reach {
+    pub v4_ok: Vec<String>,
+    pub v4_fail: Vec<String>,
+    pub v6_ok: Vec<String>,
+    pub v6_fail: Vec<String>,
+    pub via: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

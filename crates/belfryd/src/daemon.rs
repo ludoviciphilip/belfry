@@ -21,6 +21,10 @@ pub struct Room {
     pub nickname: String,
     pub active: bool,
     pub created: u64,
+    /// Guests listen too, so friends who can't reach the host can enter
+    /// through them. 0 = not assigned yet (rooms from before 0.4).
+    #[serde(default)]
+    pub listen_port: u16,
 }
 
 impl Room {
@@ -60,6 +64,8 @@ pub struct Daemon {
     /// Last computed view of each room. Computing one asks the engine
     /// (100-400 ms), so status and chat answer from here.
     views: Mutex<HashMap<String, (Instant, RoomView)>>,
+    pub reach: crate::reach::ReachBook,
+    hello_sent: Mutex<HashMap<String, Instant>>,
 }
 
 fn now() -> u64 {
@@ -74,6 +80,22 @@ fn port_free(port: u16) -> bool {
     TcpListener::bind(("0.0.0.0", port)).is_ok() && UdpSocket::bind(("0.0.0.0", port)).is_ok()
 }
 
+/// Ports this machine's rooms listen on (hosts: the room port; guests: theirs).
+fn used_ports(rooms: &[Room]) -> Vec<u16> {
+    rooms
+        .iter()
+        .map(|r| if r.role == Role::Host { r.parsed().port } else { r.listen_port })
+        .filter(|p| *p != 0)
+        .collect()
+}
+
+fn pick_port(rooms: &[Room]) -> Result<u16, String> {
+    let used = used_ports(rooms);
+    (DEFAULT_HOST_PORT..DEFAULT_HOST_PORT + 50)
+        .find(|p| !used.contains(p) && port_free(*p))
+        .ok_or_else(|| "no free port between 11010 and 11060".to_string())
+}
+
 impl Daemon {
     pub fn new(data_dir: PathBuf, engine: Engine) -> Arc<Daemon> {
         std::fs::create_dir_all(data_dir.join("logs")).ok();
@@ -81,7 +103,15 @@ impl Daemon {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let rooms = rooms.into_iter().filter(|r| RoomCode::decode(&r.code).is_ok()).collect();
+        let mut rooms: Vec<Room> = rooms.into_iter().filter(|r| RoomCode::decode(&r.code).is_ok()).collect();
+        // Rooms joined before guests had a fixed port get one now.
+        for i in 0..rooms.len() {
+            if rooms[i].role == Role::Guest && rooms[i].listen_port == 0 {
+                if let Ok(p) = pick_port(&rooms) {
+                    rooms[i].listen_port = p;
+                }
+            }
+        }
         let engine_version = engine.version();
         Arc::new(Daemon {
             chat: crate::chat::ChatStore::new(data_dir.join("chat")),
@@ -92,6 +122,8 @@ impl Daemon {
             runs: Mutex::new(HashMap::new()),
             public: Mutex::new(Public::default()),
             views: Mutex::new(HashMap::new()),
+            reach: Default::default(),
+            hello_sent: Mutex::new(HashMap::new()),
         })
     }
 
@@ -118,14 +150,7 @@ impl Daemon {
             r => r,
         };
         let mut rooms = self.rooms.lock().unwrap();
-        let used: Vec<u16> = rooms
-            .iter()
-            .filter(|r| r.role == Role::Host)
-            .map(|r| r.parsed().port)
-            .collect();
-        let port = (DEFAULT_HOST_PORT..DEFAULT_HOST_PORT + 50)
-            .find(|p| !used.contains(p) && port_free(*p))
-            .ok_or("no free port between 11010 and 11060")?;
+        let port = pick_port(&rooms)?;
         let mut code = RoomCode::generate(name, port);
         code.relay = relay;
         let room = Room {
@@ -134,6 +159,7 @@ impl Daemon {
             nickname: clean_nickname(&req.nickname),
             active: true,
             created: now(),
+            listen_port: 0,
         };
         let id = hex(&code.id);
         rooms.push(room);
@@ -159,13 +185,16 @@ impl Daemon {
             r.nickname = clean_nickname(&req.nickname);
             r.active = true;
             self.runs.lock().unwrap().remove(&id).map(kill_run);
+            self.hello_sent.lock().unwrap().remove(&id);
         } else {
+            let listen_port = pick_port(&rooms).unwrap_or(0);
             rooms.push(Room {
                 code: code.encode(),
                 role: Role::Guest,
                 nickname: clean_nickname(&req.nickname),
                 active: true,
                 created: now(),
+                listen_port,
             });
         }
         self.save(&rooms);
@@ -208,6 +237,7 @@ impl Daemon {
         self.runs.lock().unwrap().remove(id).map(kill_run);
         let _ = std::fs::remove_file(self.log_path(id));
         self.chat.delete(id);
+        self.reach.forget(id);
         Ok(())
     }
 
@@ -261,8 +291,13 @@ impl Daemon {
                 a.push("-p".into());
                 a.extend(c.peer_urls());
                 a.push("-l".into());
-                a.push("tcp://0.0.0.0:0".into());
-                a.push("udp://0.0.0.0:0".into());
+                let p = room.listen_port;
+                a.push(format!("tcp://0.0.0.0:{p}"));
+                a.push(format!("udp://0.0.0.0:{p}"));
+                if p != 0 {
+                    a.push(format!("tcp://[::]:{p}"));
+                    a.push(format!("udp://[::]:{p}"));
+                }
             }
         }
         a
@@ -414,6 +449,55 @@ impl Daemon {
         Ok(self.chat.recent(id, 200))
     }
 
+    /// Host side: a guest reports how it reached us and how to reach it.
+    pub fn peer_hello(&self, id: &str, key: &str, from: &std::net::IpAddr, mut hello: Hello) -> Result<(), String> {
+        let room = self.peer_ok(id, key, from)?;
+        if room.role != Role::Host {
+            return Err("only the host collects reachability".into());
+        }
+        hello.name = clean_nickname(&hello.name);
+        let p = self.public.lock().unwrap().clone();
+        self.reach.record(id, &from.to_string(), hello, p.v4, p.v6);
+        Ok(())
+    }
+
+    /// Guest side, every minute per room: test the host's public addresses
+    /// and tell it the results plus our own addresses.
+    pub fn send_hellos(&self) {
+        let rooms: Vec<Room> = self
+            .rooms
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.active && r.role == Role::Guest)
+            .cloned()
+            .collect();
+        let me = self.public.lock().unwrap().clone();
+        for room in rooms {
+            let id = room.id();
+            let due = self.hello_sent.lock().unwrap().get(&id).map_or(true, |t| t.elapsed() > Duration::from_secs(60));
+            if !due {
+                continue;
+            }
+            let Some(v) = self.cached_view(&id) else { continue };
+            if v.state != RoomState::Online {
+                continue;
+            }
+            let c = room.parsed();
+            let hello = Hello {
+                name: room.nickname.clone(),
+                v4: me.v4.map(|i| i.to_string()),
+                v6: me.v6.map(|i| i.to_string()),
+                port: room.listen_port,
+                host_v4_ok: crate::reach::test_v4(c.v4, me.v4, c.port),
+                host_v6_ok: crate::reach::test_v6(c.v6, me.v6, c.port),
+            };
+            if crate::chat::send_hello(&v.host_ip, &id, &v.peer_key, &hello).is_ok() {
+                self.hello_sent.lock().unwrap().insert(id, Instant::now());
+            }
+        }
+    }
+
     /// Guests pull the host's recent history to fill gaps.
     pub fn sync_chats(&self) {
         let rooms: Vec<Room> = self
@@ -502,6 +586,25 @@ impl Daemon {
     }
 
     fn compute_view(&self, id: &str) -> Option<RoomView> {
+        let mut v = self.compute_core(id)?;
+        if v.role == Role::Host {
+            let c = self.room_by_id(id)?.parsed();
+            let p = self.public.lock().unwrap().clone();
+            let present: Vec<(String, String)> =
+                v.members.iter().filter(|m| m.link != Link::Me).map(|m| (m.ip.clone(), m.name.clone())).collect();
+            let (reach, alt) = self.reach.summary(id, &present);
+            let mut full = c;
+            full.v4 = p.v4;
+            full.v6 = p.v6;
+            full.alt = alt;
+            v.public_addrs = full.v4.map(|i| i.to_string()).into_iter().chain(full.v6.map(|i| i.to_string())).collect();
+            v.code = Some(full.encode());
+            v.reach = Some(reach);
+        }
+        Some(v)
+    }
+
+    fn compute_core(&self, id: &str) -> Option<RoomView> {
         let room = self.rooms.lock().unwrap().iter().find(|r| r.id() == id)?.clone();
         let c = room.parsed();
         let host_ip = c.host_ip().to_string();
@@ -522,20 +625,8 @@ impl Daemon {
             chat_seq: self.chat.last_seq(id),
             peer_key: peer_key(&c.network_secret()),
             cidr: c.cidr(),
+            reach: None,
         };
-        if room.role == Role::Host {
-            let p = self.public.lock().unwrap().clone();
-            let mut full = c.clone();
-            full.v4 = p.v4;
-            full.v6 = p.v6;
-            v.public_addrs = full
-                .v4
-                .map(|i| i.to_string())
-                .into_iter()
-                .chain(full.v6.map(|i| i.to_string()))
-                .collect();
-            v.code = Some(full.encode());
-        }
         if !room.active {
             return Some(v);
         }
