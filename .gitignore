@@ -5,3 +5,6 @@ src-tauri/engine/
 src-tauri/binaries/
 src-tauri/gen/
 *.log
+
+# instaláveis guardados localmente (não versionar)
+dist/

@@ -3,10 +3,15 @@
 //! Layout (version 1), then Crockford base32 as one word prefixed `BLF`:
 //! `ver | id[6] | secret[12] | subnet[2] | port[2] | flags | v4[4]? | v6[16]? |
 //!  name_len | name | relay_len? | relay? | crc16[2]`
+//! Version 2 (only used when there are alternative entry points) inserts
+//! before the CRC: `alt_count | (flags | v4[4]? | v6[16]? | port[2])*`:
+//! members who were verified reachable, so friends can enter through them.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 const VERSION: u8 = 1;
+const VERSION_ALT: u8 = 2;
+pub const MAX_ALT: usize = 3;
 const PREFIX: &str = "BLF";
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const F_V4: u8 = 1;
@@ -25,6 +30,26 @@ pub struct RoomCode {
     pub v6: Option<Ipv6Addr>,
     pub name: String,
     pub relay: Option<String>,
+    /// Other members friends can connect to when the host is unreachable.
+    pub alt: Vec<AltPeer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AltPeer {
+    pub v4: Option<Ipv4Addr>,
+    pub v6: Option<Ipv6Addr>,
+    pub port: u16,
+}
+
+fn urls_for(v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>, port: u16, out: &mut Vec<String>) {
+    if let Some(ip) = v6 {
+        out.push(format!("udp://[{ip}]:{port}"));
+        out.push(format!("tcp://[{ip}]:{port}"));
+    }
+    if let Some(ip) = v4 {
+        out.push(format!("udp://{ip}:{port}"));
+        out.push(format!("tcp://{ip}:{port}"));
+    }
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -121,6 +146,7 @@ impl RoomCode {
             v6: None,
             name: truncate_utf8(name.trim(), MAX_NAME).to_string(),
             relay: None,
+            alt: vec![],
         }
     }
 
@@ -143,13 +169,9 @@ impl RoomCode {
     /// Where a guest should try to reach the host (and the relay, if any).
     pub fn peer_urls(&self) -> Vec<String> {
         let mut v = Vec::new();
-        if let Some(ip) = self.v6 {
-            v.push(format!("udp://[{ip}]:{}", self.port));
-            v.push(format!("tcp://[{ip}]:{}", self.port));
-        }
-        if let Some(ip) = self.v4 {
-            v.push(format!("udp://{ip}:{}", self.port));
-            v.push(format!("tcp://{ip}:{}", self.port));
+        urls_for(self.v4, self.v6, self.port, &mut v);
+        for a in self.alt.iter().take(MAX_ALT) {
+            urls_for(a.v4, a.v6, a.port, &mut v);
         }
         if let Some(r) = &self.relay {
             v.push(r.clone());
@@ -158,7 +180,8 @@ impl RoomCode {
     }
 
     pub fn encode(&self) -> String {
-        let mut b = vec![VERSION];
+        let alt: Vec<&AltPeer> = self.alt.iter().filter(|a| a.v4.is_some() || a.v6.is_some()).take(MAX_ALT).collect();
+        let mut b = vec![if alt.is_empty() { VERSION } else { VERSION_ALT }];
         b.extend_from_slice(&self.id);
         b.extend_from_slice(&self.secret);
         b.extend_from_slice(&self.subnet);
@@ -187,6 +210,19 @@ impl RoomCode {
             let r = truncate_utf8(r, 200);
             b.push(r.len() as u8);
             b.extend_from_slice(r.as_bytes());
+        }
+        if !alt.is_empty() {
+            b.push(alt.len() as u8);
+            for a in alt {
+                b.push(a.v4.map_or(0, |_| F_V4) | a.v6.map_or(0, |_| F_V6));
+                if let Some(ip) = a.v4 {
+                    b.extend_from_slice(&ip.octets());
+                }
+                if let Some(ip) = a.v6 {
+                    b.extend_from_slice(&ip.octets());
+                }
+                b.extend_from_slice(&a.port.to_be_bytes());
+            }
         }
         let crc = crc16(&b);
         b.extend_from_slice(&crc.to_be_bytes());
@@ -227,7 +263,7 @@ impl RoomCode {
         }
         let mut r = Reader { b: data, i: 0 };
         let ver = r.u8()?;
-        if ver != VERSION {
+        if ver != VERSION && ver != VERSION_ALT {
             return Err(format!("code version {ver} needs a newer Belfry"));
         }
         let id: [u8; 6] = r.take(6)?.try_into().unwrap();
@@ -259,7 +295,18 @@ impl RoomCode {
         } else {
             None
         };
-        Ok(RoomCode { id, secret, subnet, port, v4, v6, name, relay })
+        let mut alt = Vec::new();
+        if ver == VERSION_ALT {
+            let n = r.u8()? as usize;
+            for _ in 0..n.min(MAX_ALT) {
+                let fl = r.u8()?;
+                let v4 = if fl & F_V4 != 0 { Some(Ipv4Addr::from(<[u8; 4]>::try_from(r.take(4)?).unwrap())) } else { None };
+                let v6 = if fl & F_V6 != 0 { Some(Ipv6Addr::from(<[u8; 16]>::try_from(r.take(16)?).unwrap())) } else { None };
+                let port = u16::from_be_bytes(r.take(2)?.try_into().unwrap());
+                alt.push(AltPeer { v4, v6, port });
+            }
+        }
+        Ok(RoomCode { id, secret, subnet, port, v4, v6, name, relay, alt })
     }
 }
 
@@ -312,6 +359,26 @@ mod tests {
             let messy = format!(" {} ", enc.to_lowercase().replace('0', "o"));
             assert_eq!(RoomCode::decode(&messy).unwrap(), expect);
         }
+    }
+
+    #[test]
+    fn alt_peers_round_trip() {
+        let mut c = sample();
+        let v1 = c.encode();
+        assert!(v1.len() > 10);
+        c.alt = vec![
+            AltPeer { v4: None, v6: Some("2804:14c::1".parse().unwrap()), port: 11012 },
+            AltPeer { v4: Some("189.1.2.3".parse().unwrap()), v6: None, port: 11010 },
+        ];
+        let enc = c.encode();
+        let d = RoomCode::decode(&enc).unwrap();
+        assert_eq!(d, c);
+        // v1 codes still decode, with no alternatives.
+        assert!(RoomCode::decode(&v1).unwrap().alt.is_empty());
+        let urls = d.peer_urls();
+        assert_eq!(urls.len(), 4 + 4);
+        assert!(urls.contains(&"tcp://[2804:14c::1]:11012".to_string()));
+        assert!(urls.iter().all(|u| crate::valid_peer_url(u)));
     }
 
     #[test]

@@ -13,6 +13,7 @@ mod daemon;
 mod engine;
 mod install;
 mod platform;
+mod reach;
 mod stun;
 #[cfg(windows)]
 mod winsvc;
@@ -100,6 +101,14 @@ pub fn run_daemon(o: &Opts, stop: Arc<AtomicBool>) -> Result<(), String> {
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(15));
             d.sync_chats();
+        });
+    }
+    {
+        // Own thread: probes can take a few seconds when an address is dead.
+        let d = d.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(15));
+            d.send_hellos();
         });
     }
     {
