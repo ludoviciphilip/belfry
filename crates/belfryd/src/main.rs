@@ -8,6 +8,7 @@
 //!   belfryd version
 
 mod api;
+mod beacon;
 mod chat;
 mod daemon;
 mod engine;
@@ -101,6 +102,21 @@ pub fn run_daemon(o: &Opts, stop: Arc<AtomicBool>) -> Result<(), String> {
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(15));
             d.sync_chats();
+        });
+    }
+    {
+        // DHT beacons: hosts publish their current code, lost guests look it up.
+        let d = d.clone();
+        std::thread::spawn(move || {
+            let mut tick = 0u64;
+            loop {
+                std::thread::sleep(Duration::from_secs(10));
+                d.reconnect_lost();
+                if tick % 6 == 0 {
+                    d.publish_beacons();
+                }
+                tick += 1;
+            }
         });
     }
     {

@@ -66,6 +66,11 @@ pub struct Daemon {
     views: Mutex<HashMap<String, (Instant, RoomView)>>,
     pub reach: crate::reach::ReachBook,
     hello_sent: Mutex<HashMap<String, Instant>>,
+    beacon: crate::beacon::Beacon,
+    /// Host: last code published per room, and when.
+    published: Mutex<HashMap<String, (String, Instant)>>,
+    /// Guest: since when each room can't reach the host, last DHT lookup.
+    offline_since: Mutex<HashMap<String, (Instant, Option<Instant>)>>,
 }
 
 fn now() -> u64 {
@@ -124,6 +129,9 @@ impl Daemon {
             views: Mutex::new(HashMap::new()),
             reach: Default::default(),
             hello_sent: Mutex::new(HashMap::new()),
+            beacon: Default::default(),
+            published: Mutex::new(HashMap::new()),
+            offline_since: Mutex::new(HashMap::new()),
         })
     }
 
@@ -495,6 +503,77 @@ impl Daemon {
             if crate::chat::send_hello(&v.host_ip, &id, &v.peer_key, &hello).is_ok() {
                 self.hello_sent.lock().unwrap().insert(id, Instant::now());
             }
+        }
+    }
+
+    /// Host: keep each room's current code in the DHT (on change, and every
+    /// 30 min so it doesn't expire). Called every minute.
+    pub fn publish_beacons(&self) {
+        let rooms: Vec<Room> =
+            self.rooms.lock().unwrap().iter().filter(|r| r.active && r.role == Role::Host).cloned().collect();
+        for room in rooms {
+            let id = room.id();
+            let Some(code) = self.cached_view(&id).and_then(|v| v.code) else { continue };
+            let Ok(full) = RoomCode::decode(&code) else { continue };
+            if full.v4.is_none() && full.v6.is_none() {
+                continue;
+            }
+            let due = match self.published.lock().unwrap().get(&id) {
+                Some((c, at)) => c != &code || at.elapsed() > Duration::from_secs(30 * 60),
+                None => true,
+            };
+            if !due {
+                continue;
+            }
+            match self.beacon.publish(&full) {
+                Ok(()) => {
+                    self.published.lock().unwrap().insert(id, (code, Instant::now()));
+                }
+                Err(e) => eprintln!("beacon publish failed for {id}: {e}"),
+            }
+        }
+    }
+
+    /// Guest: when the host has been unreachable for a while, look up its
+    /// current code in the DHT and reconnect with it. Called every 10 s.
+    pub fn reconnect_lost(&self) {
+        let rooms: Vec<Room> =
+            self.rooms.lock().unwrap().iter().filter(|r| r.active && r.role == Role::Guest).cloned().collect();
+        for room in rooms {
+            let id = room.id();
+            let online = self.cached_view(&id).is_some_and(|v| v.state == RoomState::Online);
+            let due = {
+                let mut map = self.offline_since.lock().unwrap();
+                if online {
+                    map.remove(&id);
+                    false
+                } else {
+                    let e = map.entry(id.clone()).or_insert((Instant::now(), None));
+                    let waited = e.0.elapsed() > Duration::from_secs(20);
+                    let not_recent = e.1.is_none_or(|t| t.elapsed() > Duration::from_secs(90));
+                    if waited && not_recent {
+                        e.1 = Some(Instant::now());
+                    }
+                    waited && not_recent
+                }
+            };
+            if !due {
+                continue;
+            }
+            let old = room.parsed();
+            let Some(fresh) = self.beacon.lookup(&old) else { continue };
+            if !crate::beacon::addrs_differ(&old, &fresh) {
+                continue;
+            }
+            eprintln!("room {id}: host moved, reconnecting with its new address");
+            {
+                let mut rooms = self.rooms.lock().unwrap();
+                let Some(r) = rooms.iter_mut().find(|r| r.id() == id) else { continue };
+                r.code = fresh.encode();
+                self.save(&rooms);
+            }
+            self.runs.lock().unwrap().remove(&id).map(kill_run);
+            self.offline_since.lock().unwrap().remove(&id);
         }
     }
 
